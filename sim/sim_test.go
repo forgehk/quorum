@@ -287,3 +287,92 @@ func TestTheCheckerCatchesStaleReads(t *testing.T) {
 	}
 	t.Logf("stale reads caught in %d of 60 seeds", caught)
 }
+
+func TestLeadershipTransferHandsOverWithinOneTerm(t *testing.T) {
+	c := quiet(Options{Seed: 5})
+	mustDo(t, c, 1, put("a", "1"))
+	old := c.Leader()
+	term := c.Node(old).Term()
+	target := (old + 1) % 5
+	if !c.TransferLeadership(target) {
+		t.Fatal("the leader refused the transfer")
+	}
+	// CheckQuorum is on, so every voter is inside a lease. The transfer must get through anyway.
+	for i := 0; i < 100 && c.Leader() != target; i++ {
+		c.Tick()
+	}
+	if c.Leader() != target {
+		t.Fatalf("node %d did not take over; the leader is %d", target, c.Leader())
+	}
+	if got := c.Node(target).Term(); got != term+1 {
+		t.Fatalf("the handover took the term from %d to %d, want one election", term, got)
+	}
+	mustDo(t, c, 2, put("a", "2"))
+	settle(t, c)
+	if got := c.Store(old).Read("a"); got.Value != "2" {
+		t.Fatalf("the old leader has a=%q", got.Value)
+	}
+}
+
+func TestATransferCatchesTheTargetUpFirst(t *testing.T) {
+	c := quiet(Options{Seed: 6})
+	mustDo(t, c, 1, put("a", "1"))
+	lead := c.Leader()
+	target := (lead + 2) % 5
+	c.Isolate(target)
+	for seq := uint64(2); seq <= 30; seq++ {
+		mustDo(t, c, seq, put("a", strconv.Itoa(int(seq))))
+	}
+	c.Heal()
+	if !c.TransferLeadership(target) {
+		t.Fatal("the leader refused the transfer")
+	}
+	if _, _, ok := c.Node(lead).Propose([]byte("x")); ok {
+		t.Fatal("the leader accepted a proposal while handing over")
+	}
+	for i := 0; i < 100 && c.Leader() != target; i++ {
+		c.Tick()
+	}
+	if c.Leader() != target {
+		t.Fatalf("the lagging node %d did not take over; the leader is %d", target, c.Leader())
+	}
+	if got := c.Store(target).Read("a"); got.Value != "30" {
+		t.Fatalf("the new leader took over without the last write: a=%q", got.Value)
+	}
+}
+
+func TestATransferToAnUnreachableNodeIsAbandoned(t *testing.T) {
+	c := quiet(Options{Seed: 7})
+	mustDo(t, c, 1, put("a", "1"))
+	lead := c.Leader()
+	term := c.Node(lead).Term()
+	target := (lead + 1) % 5
+	c.Isolate(target)
+	if !c.TransferLeadership(target) {
+		t.Fatal("the leader refused the transfer")
+	}
+	c.Run(c.o.ElectionTick + 1)
+	if c.Leader() != lead || c.Node(lead).Term() != term {
+		t.Fatalf("leadership moved to node %d in term %d", c.Leader(), c.Node(c.Leader()).Term())
+	}
+	if c.Node(lead).Transferee() != raft.None {
+		t.Fatal("the transfer is still pending after an election timeout")
+	}
+	mustDo(t, c, 2, put("a", "2"))
+}
+
+func TestRandomFaultsWithLeadershipTransfers(t *testing.T) {
+	transfers := 0
+	for seed := int64(1); seed <= int64(seeds(t, 120)); seed++ {
+		o := faulty(seed)
+		o.Transfers, o.FaultEvery = true, 100
+		result := Run(o)
+		if result.Violation != "" {
+			t.Fatalf("seed %d: %s", seed, result.Violation)
+		}
+		transfers += result.Transfers
+	}
+	if transfers == 0 {
+		t.Fatal("no leadership transfer was started")
+	}
+}
