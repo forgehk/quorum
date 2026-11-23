@@ -48,6 +48,9 @@ type Options struct {
 	HeartbeatTick int
 	NoPreVote     bool
 	NoCheckQuorum bool
+	// Transfers turns about one fault in four into a leadership transfer to a
+	// random running node. Off by default, so existing seeds replay unchanged.
+	Transfers bool
 	// UnsafeLocalReads answers gets from the local state of whichever node believes
 	// it is the leader, without going through the log. It is wrong on purpose: a
 	// deposed leader that has not yet noticed serves stale data. The tests use it
@@ -83,6 +86,7 @@ type Stats struct {
 	Snapshots  int
 	Crashes    int
 	Partitions int
+	Transfers  int // leadership transfers started
 	Messages   int
 	Dropped    int
 }
@@ -378,6 +382,16 @@ func (c *Cluster) randomCommand(cl *client) kv.Command {
 
 func (c *Cluster) injectFault() {
 	n := len(c.members)
+	if c.o.Transfers && c.rng.Intn(4) == 0 {
+		var up []int
+		for _, m := range c.members {
+			if m.node != nil {
+				up = append(up, m.id)
+			}
+		}
+		c.TransferLeadership(up[c.rng.Intn(len(up))])
+		return
+	}
 	switch r := c.rng.Intn(10); {
 	case r < 3:
 		order := c.rng.Perm(n)
@@ -458,6 +472,17 @@ func (c *Cluster) Restart(id int) {
 	if m := c.members[id]; m.node == nil {
 		c.start(m)
 	}
+}
+
+// TransferLeadership asks the current leader to hand over to id. It reports
+// whether a transfer was started.
+func (c *Cluster) TransferLeadership(id int) bool {
+	lead := c.Leader()
+	if lead == raft.None || c.members[id].node == nil || !c.members[lead].node.TransferLeadership(id) {
+		return false
+	}
+	c.stats.Transfers++
+	return true
 }
 
 // Leader returns the running leader with the highest term, or raft.None.
