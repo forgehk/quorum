@@ -24,8 +24,9 @@ No dependencies outside the Go standard library.
 | Compaction | The log is cut at a snapshot of the state machine |
 | Snapshot transfer | A follower too far behind to be caught up from the log is sent the snapshot |
 | Exactly-once commands | Client id and sequence number on every command, a session table in the state machine and in its snapshots |
+| Leadership transfer | The leader stops taking proposals, catches the target's log up, then tells it to stand at once; voters set their leases aside for that one election, and a handover that has not happened within an election timeout is dropped |
 
-Not implemented: membership changes, leadership transfer, read leases, a network transport and an on-disk log. The node is the algorithm; the simulator is its only host so far.
+Not implemented: membership changes, read leases, a network transport and an on-disk log. The node is the algorithm; the simulator is its only host so far.
 
 ## What the simulator checks
 
@@ -69,7 +70,7 @@ seed 26: VIOLATION at tick 4009: linearizability: no sequential order explains t
 ## Use
 
 ```bash
-go test ./...                          # 34 tests, about 10 seconds
+go test ./...                          # 38 tests, about 10 seconds
 go test -race ./...                    # the same under the race detector
 QUORUM_SEEDS=2000 go test ./sim        # more seeds per property test
 
