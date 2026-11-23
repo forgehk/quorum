@@ -14,8 +14,8 @@
 //
 // Implemented: leader election with randomized timeouts, Pre-Vote, CheckQuorum,
 // log replication with fast conflict back-off, the current-term commit rule,
-// log compaction, and snapshot transfer to followers that have fallen behind.
-// Not implemented: membership changes and leadership transfer.
+// log compaction, snapshot transfer to followers that have fallen behind, and
+// leadership transfer. Not implemented: membership changes.
 package raft
 
 import (
@@ -62,6 +62,7 @@ const (
 	MsgApp
 	MsgAppResp
 	MsgSnap
+	MsgTimeoutNow
 )
 
 type Message struct {
@@ -76,6 +77,7 @@ type Message struct {
 	Match    uint64 // append responses: the highest index known to match the leader
 	Hint     uint64 // rejected appends: where the leader should retry from
 	Snapshot *Snapshot
+	Transfer bool // votes: the leader asked for this election, so a lease does not hold it back
 }
 
 // Persistent is the state Raft requires on stable storage. A Node writes to it
@@ -127,6 +129,9 @@ type Node struct {
 
 	msgs        []Message
 	pendingSnap *Snapshot
+
+	transferee      int // the peer a leader is handing over to, or None
+	transferElapsed int
 }
 
 // New starts a node from its persistent state. A node that restarts with a
@@ -135,7 +140,7 @@ func New(cfg Config, p *Persistent) *Node {
 	if cfg.MaxBatch <= 0 {
 		cfg.MaxBatch = 64
 	}
-	n := &Node{cfg: cfg, p: p, lead: None, commit: p.Snapshot.Index, applied: p.Snapshot.Index}
+	n := &Node{cfg: cfg, p: p, lead: None, transferee: None, commit: p.Snapshot.Index, applied: p.Snapshot.Index}
 	if p.Snapshot.Index > 0 {
 		snap := p.Snapshot
 		n.pendingSnap = &snap
@@ -153,6 +158,9 @@ func (n *Node) Applied() uint64    { return n.applied }
 func (n *Node) LastIndex() uint64  { return n.lastIndex() }
 func (n *Node) FirstIndex() uint64 { return n.p.Snapshot.Index + 1 }
 
+// Transferee is the peer a leader is handing leadership to, or None.
+func (n *Node) Transferee() int { return n.transferee }
+
 // Tick advances logical time by one unit.
 func (n *Node) Tick() {
 	n.electionElapsed++
@@ -161,6 +169,12 @@ func (n *Node) Tick() {
 			n.campaign(n.cfg.PreVote)
 		}
 		return
+	}
+	if n.transferee != None {
+		n.transferElapsed++
+		if n.transferElapsed >= n.cfg.ElectionTick {
+			n.transferee = None // the target did not take over in time; accept proposals again
+		}
 	}
 	if n.cfg.CheckQuorum && n.electionElapsed >= n.cfg.ElectionTick {
 		n.electionElapsed = 0
@@ -183,15 +197,38 @@ func (n *Node) Tick() {
 	}
 }
 
-// Propose appends data to the log if this node is the leader. The entry is
-// committed only when it later comes out of Applies.
+// Propose appends data to the log if this node is the leader and is not
+// handing over leadership. The entry is committed only when it later comes out
+// of Applies.
 func (n *Node) Propose(data []byte) (index, term uint64, ok bool) {
-	if n.state != Leader {
+	if n.state != Leader || n.transferee != None {
 		return 0, 0, false
 	}
 	n.appendEntry(data)
 	n.broadcast()
 	return n.lastIndex(), n.p.Term, true
+}
+
+// TransferLeadership asks the leader to hand over to peer to (Raft thesis
+// section 3.10). The leader stops accepting proposals, brings to's log up to
+// date, then tells it to start an election at once, skipping Pre-Vote and the
+// other nodes' leases. If to has not taken over within an election timeout,
+// the transfer is abandoned and proposals resume. It reports whether a
+// transfer is in progress.
+func (n *Node) TransferLeadership(to int) bool {
+	if n.state != Leader || to == n.cfg.ID || !n.isPeer(to) {
+		return false
+	}
+	if n.transferee == to {
+		return true
+	}
+	n.transferee, n.transferElapsed = to, 0
+	if n.match[to] == n.lastIndex() {
+		n.send(Message{Type: MsgTimeoutNow, To: to, Term: n.p.Term})
+	} else {
+		n.sendAppend(to)
+	}
+	return true
 }
 
 // Messages returns the messages to send and clears the outbox.
@@ -231,7 +268,7 @@ func (n *Node) Compact(index uint64, data []byte) {
 func (n *Node) Step(m Message) {
 	switch {
 	case m.Term > n.p.Term:
-		if (m.Type == MsgVote || m.Type == MsgPreVote) && n.inLease() {
+		if (m.Type == MsgVote || m.Type == MsgPreVote) && n.inLease() && !m.Transfer {
 			// We heard from a leader recently, so this candidate does not speak for a quorum.
 			return
 		}
@@ -300,6 +337,10 @@ func (n *Node) Step(m Message) {
 	case MsgAppResp:
 		if n.state == Leader {
 			n.handleAppendResp(m)
+		}
+	case MsgTimeoutNow:
+		if n.state == Follower {
+			n.startCampaign(false, true)
 		}
 	}
 }
@@ -411,22 +452,32 @@ func (n *Node) handleAppendResp(m Message) {
 		n.sendAppend(m.From)
 		return
 	}
-	if m.Match > n.match[m.From] {
+	advanced := m.Match > n.match[m.From]
+	if advanced {
 		n.match[m.From] = m.Match
 		if n.next[m.From] <= m.Match {
 			n.next[m.From] = m.Match + 1
 		}
-		if n.maybeCommit() {
-			n.broadcast()
-			return
-		}
+	}
+	if m.From == n.transferee && n.match[m.From] == n.lastIndex() {
+		// The target holds everything we have. Sent again on every such answer
+		// until it takes over, in case one is lost.
+		n.send(Message{Type: MsgTimeoutNow, To: m.From, Term: n.p.Term})
+	}
+	if advanced && n.maybeCommit() {
+		n.broadcast()
+		return
 	}
 	if n.next[m.From] <= n.lastIndex() {
 		n.sendAppend(m.From)
 	}
 }
 
-func (n *Node) campaign(pre bool) {
+func (n *Node) campaign(pre bool) { n.startCampaign(pre, false) }
+
+// startCampaign runs for leader. transfer marks an election the leader asked
+// for, which voters grant even while they still hear from that leader.
+func (n *Node) startCampaign(pre, transfer bool) {
 	n.resetTimer()
 	n.lead = None
 	n.votes = map[int]bool{n.cfg.ID: true}
@@ -442,7 +493,7 @@ func (n *Node) campaign(pre bool) {
 	}
 	if n.quorum() == 1 {
 		if pre {
-			n.campaign(false)
+			n.startCampaign(false, transfer)
 		} else {
 			n.becomeLeader()
 		}
@@ -450,7 +501,7 @@ func (n *Node) campaign(pre bool) {
 	}
 	for _, id := range n.cfg.Peers {
 		if id != n.cfg.ID {
-			n.send(Message{Type: kind, To: id, Term: term, LogIndex: n.lastIndex(), LogTerm: n.lastTerm()})
+			n.send(Message{Type: kind, To: id, Term: term, LogIndex: n.lastIndex(), LogTerm: n.lastTerm(), Transfer: transfer})
 		}
 	}
 }
@@ -477,12 +528,14 @@ func (n *Node) becomeFollower(term uint64, lead int) {
 	}
 	n.state = Follower
 	n.lead = lead
+	n.transferee = None
 	n.resetTimer()
 }
 
 func (n *Node) becomeLeader() {
 	n.state = Leader
 	n.lead = n.cfg.ID
+	n.transferee = None
 	n.resetTimer()
 	n.next, n.match, n.active = map[int]uint64{}, map[int]uint64{}, map[int]bool{}
 	for _, id := range n.cfg.Peers {
@@ -559,6 +612,15 @@ func (n *Node) resetTimer() {
 	if n.cfg.Rand != nil && n.cfg.ElectionTick > 0 {
 		n.timeout += n.cfg.Rand.Intn(n.cfg.ElectionTick)
 	}
+}
+
+func (n *Node) isPeer(id int) bool {
+	for _, p := range n.cfg.Peers {
+		if p == id {
+			return true
+		}
+	}
+	return false
 }
 
 func (n *Node) quorum() int { return len(n.cfg.Peers)/2 + 1 }
