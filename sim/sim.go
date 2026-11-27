@@ -51,6 +51,11 @@ type Options struct {
 	// Transfers turns about one fault in four into a leadership transfer to a
 	// random running node. Off by default, so existing seeds replay unchanged.
 	Transfers bool
+	// ReadIndex answers gets through raft's ReadIndex instead of the log: the
+	// leader confirms with a quorum that it still leads, and the node answers
+	// from its store once it has applied the confirmed index. Off by default,
+	// so existing seeds replay unchanged.
+	ReadIndex bool
 	// UnsafeLocalReads answers gets from the local state of whichever node believes
 	// it is the leader, without going through the log. It is wrong on purpose: a
 	// deposed leader that has not yet noticed serves stale data. The tests use it
@@ -87,6 +92,7 @@ type Stats struct {
 	Crashes    int
 	Partitions int
 	Transfers  int // leadership transfers started
+	IndexReads int // gets answered through ReadIndex
 	Messages   int
 	Dropped    int
 }
@@ -108,6 +114,7 @@ type member struct {
 	node        *raft.Node // nil while crashed
 	store       *kv.Store
 	incarnation int
+	reads       []raft.ReadState // confirmed, waiting for the store to catch up
 }
 
 type client struct {
@@ -168,6 +175,7 @@ func (c *Cluster) start(m *member) {
 	}
 	m.incarnation++
 	m.store = kv.New()
+	m.reads = nil
 	m.node = raft.New(raft.Config{
 		ID: m.id, Peers: peers,
 		ElectionTick: c.o.ElectionTick, HeartbeatTick: c.o.HeartbeatTick,
@@ -278,6 +286,16 @@ func (c *Cluster) drain(m *member) {
 		}
 		c.respond(m, cmd, m.store.Apply(cmd))
 	}
+	m.reads = append(m.reads, m.node.ReadStates()...)
+	waiting := m.reads[:0]
+	for _, read := range m.reads {
+		if read.Index > m.node.Applied() {
+			waiting = append(waiting, read)
+			continue
+		}
+		c.answerRead(m, read.Ctx)
+	}
+	m.reads = waiting
 	if c.o.SnapshotEvery > 0 && m.node.Applied()-m.p.Snapshot.Index >= uint64(c.o.SnapshotEvery) {
 		m.node.Compact(m.node.Applied(), m.store.Snapshot())
 		c.stats.Snapshots++
@@ -302,6 +320,18 @@ func (c *Cluster) respond(m *member, cmd kv.Command, result kv.Result) {
 		return
 	}
 	c.complete(cl, result)
+}
+
+// readCtx names one attempt at a get: the client and its sequence number.
+func readCtx(cl *client) uint64 { return cl.id<<32 | cl.seq }
+
+func (c *Cluster) answerRead(m *member, ctx uint64) {
+	cl := c.clients[ctx>>32-1]
+	if cl.cmd == nil || readCtx(cl) != ctx || !cl.waiting || cl.target != m.id || cl.incarnation != m.incarnation {
+		return
+	}
+	c.complete(cl, m.store.Read(cl.cmd.Key))
+	c.stats.IndexReads++
 }
 
 func (c *Cluster) complete(cl *client, result kv.Result) {
@@ -359,7 +389,13 @@ func (c *Cluster) runClients() {
 			c.complete(cl, target.store.Read(cl.cmd.Key))
 			continue
 		}
-		target.node.Propose(kv.Encode(*cl.cmd))
+		if c.o.ReadIndex && cl.cmd.Op == kv.Get {
+			if !target.node.ReadIndex(readCtx(cl)) {
+				continue // a new leader that has not committed in its term yet; ask again next tick
+			}
+		} else {
+			target.node.Propose(kv.Encode(*cl.cmd))
+		}
 		cl.waiting, cl.incarnation, cl.deadline = true, target.incarnation, c.now+int64(c.o.RetryAfter)
 	}
 }
