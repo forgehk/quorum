@@ -298,3 +298,101 @@ func TestRestartKeepsTermVoteAndLog(t *testing.T) {
 		t.Fatal("voted a second time in the same term after a restart")
 	}
 }
+
+func TestReadIndexIsConfirmedByAQuorumAtTheCommitIndex(t *testing.T) {
+	nodes := cluster(t, 3, nil)
+	elect(t, nodes, 0)
+	leader := nodes[0]
+	leader.Propose([]byte("a"))
+	exchange(nodes)
+	if nodes[1].ReadIndex(1) {
+		t.Fatal("a follower accepted a read")
+	}
+	if !leader.ReadIndex(7) {
+		t.Fatal("the leader refused a read after committing in its term")
+	}
+	if got := leader.ReadStates(); len(got) != 0 {
+		t.Fatalf("read confirmed before any follower answered: %v", got)
+	}
+	// Only node 1 hears the confirmation round; node 2 is cut off.
+	for _, m := range leader.Messages() {
+		if m.To == 1 {
+			nodes[1].Step(m)
+		}
+	}
+	for _, m := range nodes[1].Messages() {
+		leader.Step(m)
+	}
+	got := leader.ReadStates()
+	if len(got) != 1 || got[0].Ctx != 7 || got[0].Index != leader.Commit() {
+		t.Fatalf("want one read at commit %d, got %v", leader.Commit(), got)
+	}
+	if len(leader.ReadStates()) != 0 {
+		t.Fatal("ReadStates did not clear")
+	}
+}
+
+func TestReadIndexWaitsForTheLeaderToCommitInItsTerm(t *testing.T) {
+	nodes := cluster(t, 3, nil)
+	elect(t, nodes, 0)
+	nodes[1].campaign(false)
+	for _, m := range nodes[1].Messages() {
+		if m.To == 2 {
+			nodes[2].Step(m)
+		}
+	}
+	for _, m := range nodes[2].Messages() {
+		nodes[1].Step(m)
+	}
+	if nodes[1].State() != Leader {
+		t.Fatalf("setup failed: node 1 is %v", nodes[1].State())
+	}
+	// Its no-op is not committed yet, so its commit index may be behind.
+	if nodes[1].ReadIndex(1) {
+		t.Fatal("a new leader accepted a read before committing an entry of its term")
+	}
+	exchange(nodes)
+	if !nodes[1].ReadIndex(2) {
+		t.Fatal("the leader refused a read after committing its no-op")
+	}
+	exchange(nodes)
+	if got := nodes[1].ReadStates(); len(got) != 1 || got[0].Ctx != 2 {
+		t.Fatalf("want read 2 confirmed, got %v", got)
+	}
+}
+
+func TestReadIndexOnADeposedLeaderNeverConfirms(t *testing.T) {
+	nodes := cluster(t, 3, nil)
+	elect(t, nodes, 0)
+	stale := nodes[0]
+	delete(nodes, 0)
+	nodes[1].campaign(false)
+	exchange(nodes)
+	nodes[1].Propose([]byte("newer"))
+	exchange(nodes)
+
+	nodes[0] = stale
+	if !stale.ReadIndex(9) {
+		t.Fatal("setup failed: the stale leader should still believe it leads")
+	}
+	exchange(nodes)
+	if got := stale.ReadStates(); len(got) != 0 {
+		t.Fatalf("a deposed leader confirmed a read that would miss a newer write: %v", got)
+	}
+	if stale.State() != Follower {
+		t.Fatalf("the stale leader is %v", stale.State())
+	}
+}
+
+func TestReadIndexOnASingleNodeIsImmediate(t *testing.T) {
+	n := cluster(t, 1, nil)[0]
+	for i := 0; i < 30 && n.State() != Leader; i++ {
+		n.Tick()
+	}
+	if !n.ReadIndex(3) {
+		t.Fatal("a one-node leader refused a read")
+	}
+	if got := n.ReadStates(); len(got) != 1 || got[0].Index != n.Commit() {
+		t.Fatalf("want an immediate read at commit %d, got %v", n.Commit(), got)
+	}
+}
