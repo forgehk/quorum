@@ -25,6 +25,7 @@ No dependencies outside the Go standard library.
 | Snapshot transfer | A follower too far behind to be caught up from the log is sent the snapshot |
 | Exactly-once commands | Client id and sequence number on every command, a session table in the state machine and in its snapshots |
 | Leadership transfer | The leader stops taking proposals, catches the target's log up, then tells it to stand at once; voters set their leases aside for that one election, and a handover that has not happened within an election timeout is dropped |
+| ReadIndex reads | A get skips the log: the leader notes its commit index, confirms with one round of appends that a quorum still follows it, and the node answers once it has applied that index. Refused until the leader has committed an entry of its own term |
 
 Not implemented: membership changes, read leases, a network transport and an on-disk log. The node is the algorithm; the simulator is its only host so far.
 
@@ -65,12 +66,14 @@ seed 26: VIOLATION at tick 4009: linearizability: no sequential order explains t
 
 **Votes without the up-to-date check.** With that one condition removed from vote granting, a node with a stale log can win an election and overwrite committed entries. The simulator reports it as a state machine safety violation, though rarely: one seed in 300 on a three node cluster.
 
+**ReadIndex without the confirmation round.** With `sim.Options.ReadIndex` set, a get never enters the log, so the only thing keeping it from the stale-read bug above is the round of appends that confirms the leader still leads. Confirming every read at once instead fails the linearizability check in 145 of 200 seeds when Pre-Vote and CheckQuorum are off and a deposed leader can go on believing it leads. With both on, the CheckQuorum lease hides the bug: 400 seeds passed. Dropping the rule that a new leader must first commit an entry of its own term is caught on the first seed.
+
 **Counting replicas of an old term's entry.** Removing the current-term condition from the commit rule was *not* caught in 600 seeds. The schedule that exposes it (figure 8 in the Raft paper) is too specific for random faults to hit at this scale. That rule is covered by a unit test that builds the exact situation instead. Random simulation finds a lot, and it is not a proof.
 
 ## Use
 
 ```bash
-go test ./...                          # 38 tests, about 10 seconds
+go test ./...                          # 45 tests, about 13 seconds
 go test -race ./...                    # the same under the race detector
 QUORUM_SEEDS=2000 go test ./sim        # more seeds per property test
 
@@ -88,8 +91,10 @@ node := raft.New(raft.Config{ID: 0, Peers: []int{0, 1, 2}, ElectionTick: 20, Hea
 node.Tick()                    // time passed
 node.Step(msg)                 // a message arrived
 node.Propose(data)             // leaders only
+node.ReadIndex(ctx)            // leaders only: a read that skips the log
 for _, m := range node.Messages() { send(m) }
 for _, a := range node.Applies() { apply(a) }   // an entry, or a snapshot to restore from
+for _, r := range node.ReadStates() { serveOnceApplied(r.Ctx, r.Index) }
 ```
 
 ## Layout
