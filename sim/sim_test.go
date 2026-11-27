@@ -376,3 +376,46 @@ func TestRandomFaultsWithLeadershipTransfers(t *testing.T) {
 		t.Fatal("no leadership transfer was started")
 	}
 }
+
+// With ReadIndex a get skips the log, so the linearizability check is what
+// stands between it and the stale reads the unsafe mode above serves.
+func TestRandomFaultsWithReadIndex(t *testing.T) {
+	reads := 0
+	for seed := int64(1); seed <= int64(seeds(t, 120)); seed++ {
+		o := faulty(seed)
+		o.ReadIndex = true
+		o.Transfers = seed%2 == 0
+		result := Run(o)
+		if result.Violation != "" {
+			t.Fatalf("seed %d: %s", seed, result.Violation)
+		}
+		reads += result.IndexReads
+	}
+	if reads == 0 {
+		t.Fatal("no get was answered through ReadIndex")
+	}
+	t.Logf("%d gets answered through ReadIndex", reads)
+}
+
+func TestReadIndexOnThreeNodesOnALossyNetwork(t *testing.T) {
+	for seed := int64(1); seed <= int64(seeds(t, 80)); seed++ {
+		o := faulty(seed)
+		o.Nodes, o.DropRate, o.FaultEvery, o.ReadIndex = 3, 0.2, 60, true
+		if result := Run(o); result.Violation != "" {
+			t.Fatalf("seed %d: %s", seed, result.Violation)
+		}
+	}
+}
+
+// Without CheckQuorum a deposed leader can go on believing it leads for a long
+// time, so this is where the confirmation round earns its keep: with the round
+// skipped, most of these seeds fail the linearizability check.
+func TestReadIndexWithoutPreVoteOrCheckQuorum(t *testing.T) {
+	for seed := int64(1); seed <= int64(seeds(t, 80)); seed++ {
+		o := faulty(seed)
+		o.ReadIndex, o.NoPreVote, o.NoCheckQuorum = true, true, true
+		if result := Run(o); result.Violation != "" {
+			t.Fatalf("seed %d: %s", seed, result.Violation)
+		}
+	}
+}
