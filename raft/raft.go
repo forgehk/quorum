@@ -7,6 +7,7 @@
 //	node.Propose(data)     // a client wants this appended (leaders only)
 //	node.Messages()        // what to send
 //	node.Applies()         // what the state machine must apply, in order
+//	node.ReadStates()      // reads confirmed by ReadIndex, safe once applied
 //
 // Because every input is explicit, a whole cluster can be run inside one
 // goroutine with a seeded random source and replayed exactly. The sim package
@@ -14,8 +15,9 @@
 //
 // Implemented: leader election with randomized timeouts, Pre-Vote, CheckQuorum,
 // log replication with fast conflict back-off, the current-term commit rule,
-// log compaction, snapshot transfer to followers that have fallen behind, and
-// leadership transfer. Not implemented: membership changes.
+// log compaction, snapshot transfer to followers that have fallen behind,
+// leadership transfer, and linearizable reads through ReadIndex. Not
+// implemented: membership changes.
 package raft
 
 import (
@@ -77,7 +79,8 @@ type Message struct {
 	Match    uint64 // append responses: the highest index known to match the leader
 	Hint     uint64 // rejected appends: where the leader should retry from
 	Snapshot *Snapshot
-	Transfer bool // votes: the leader asked for this election, so a lease does not hold it back
+	Transfer bool   // votes: the leader asked for this election, so a lease does not hold it back
+	Context  uint64 // appends: the leader's latest read request. Append responses echo it back.
 }
 
 // Persistent is the state Raft requires on stable storage. A Node writes to it
@@ -101,6 +104,21 @@ type Config struct {
 	CheckQuorum   bool // a leader that cannot reach a quorum steps down
 	MaxBatch      int  // most entries in one append
 	Rand          *rand.Rand
+}
+
+// ReadState is a read that ReadIndex confirmed: the node was still leader when
+// it registered the read, and every write that had completed by then is at or
+// below Index. Answering from the state machine once it has applied Index is
+// linearizable.
+type ReadState struct {
+	Ctx   uint64
+	Index uint64
+}
+
+type pendingRead struct {
+	ReadState
+	seq  uint64
+	acks map[int]bool
 }
 
 // Apply is one step for the state machine: either an entry or a snapshot to restore from.
@@ -132,6 +150,10 @@ type Node struct {
 
 	transferee      int // the peer a leader is handing over to, or None
 	transferElapsed int
+
+	readSeq    uint64        // numbers read requests; every append carries the latest
+	reads      []pendingRead // registered reads still waiting for a quorum, oldest first
+	readStates []ReadState
 }
 
 // New starts a node from its persistent state. A node that restarts with a
@@ -229,6 +251,38 @@ func (n *Node) TransferLeadership(to int) bool {
 		n.sendAppend(to)
 	}
 	return true
+}
+
+// ReadIndex registers a read identified by ctx without writing it to the log
+// (Raft thesis section 6.4). The leader notes its commit index, then confirms
+// with a round of appends that a quorum still follows it. Once confirmed, the
+// read comes out of ReadStates. A read is refused (false) on a follower, and on
+// a leader that has not yet committed an entry of its own term, because until
+// then its commit index may be behind writes a previous leader completed. A
+// pending read is dropped if the node stops being leader; the caller retries.
+func (n *Node) ReadIndex(ctx uint64) bool {
+	if n.state != Leader {
+		return false
+	}
+	if term, _ := n.termAt(n.commit); term != n.p.Term {
+		return false
+	}
+	read := ReadState{Ctx: ctx, Index: n.commit}
+	if n.quorum() == 1 {
+		n.readStates = append(n.readStates, read)
+		return true
+	}
+	n.readSeq++
+	n.reads = append(n.reads, pendingRead{ReadState: read, seq: n.readSeq, acks: map[int]bool{n.cfg.ID: true}})
+	n.broadcast()
+	return true
+}
+
+// ReadStates returns the reads confirmed since the last call and clears them.
+func (n *Node) ReadStates() []ReadState {
+	out := n.readStates
+	n.readStates = nil
+	return out
 }
 
 // Messages returns the messages to send and clears the outbox.
@@ -379,13 +433,13 @@ func (n *Node) handleAppend(m Message) {
 		// Everything through our snapshot is committed and identical on the leader. Skip it.
 		skip := snap.Index - prev
 		if skip >= uint64(len(entries)) {
-			n.send(Message{Type: MsgAppResp, To: m.From, Term: n.p.Term, Match: snap.Index})
+			n.send(Message{Type: MsgAppResp, To: m.From, Term: n.p.Term, Context: m.Context, Match: snap.Index})
 			return
 		}
 		entries, prev, prevTerm = entries[skip:], snap.Index, snap.Term
 	}
 	if prev > n.lastIndex() {
-		n.send(Message{Type: MsgAppResp, To: m.From, Term: n.p.Term, Reject: true, Hint: n.lastIndex() + 1})
+		n.send(Message{Type: MsgAppResp, To: m.From, Term: n.p.Term, Context: m.Context, Reject: true, Hint: n.lastIndex() + 1})
 		return
 	}
 	if ours, _ := n.termAt(prev); ours != prevTerm {
@@ -397,7 +451,7 @@ func (n *Node) handleAppend(m Message) {
 			}
 			hint--
 		}
-		n.send(Message{Type: MsgAppResp, To: m.From, Term: n.p.Term, Reject: true, Hint: hint})
+		n.send(Message{Type: MsgAppResp, To: m.From, Term: n.p.Term, Context: m.Context, Reject: true, Hint: hint})
 		return
 	}
 	for i, entry := range entries {
@@ -415,7 +469,7 @@ func (n *Node) handleAppend(m Message) {
 	if c := min(m.Commit, lastNew); c > n.commit {
 		n.commit = c
 	}
-	n.send(Message{Type: MsgAppResp, To: m.From, Term: n.p.Term, Match: lastNew})
+	n.send(Message{Type: MsgAppResp, To: m.From, Term: n.p.Term, Context: m.Context, Match: lastNew})
 }
 
 func (n *Node) handleSnapshot(m Message) {
@@ -423,7 +477,7 @@ func (n *Node) handleSnapshot(m Message) {
 	n.electionElapsed = 0
 	snap := *m.Snapshot
 	if snap.Index <= n.commit {
-		n.send(Message{Type: MsgAppResp, To: m.From, Term: n.p.Term, Match: n.commit})
+		n.send(Message{Type: MsgAppResp, To: m.From, Term: n.p.Term, Context: m.Context, Match: n.commit})
 		return
 	}
 	if t, ok := n.termAt(snap.Index); ok && t == snap.Term {
@@ -435,11 +489,12 @@ func (n *Node) handleSnapshot(m Message) {
 	n.commit = snap.Index
 	n.applied = snap.Index
 	n.pendingSnap = &snap
-	n.send(Message{Type: MsgAppResp, To: m.From, Term: n.p.Term, Match: snap.Index})
+	n.send(Message{Type: MsgAppResp, To: m.From, Term: n.p.Term, Context: m.Context, Match: snap.Index})
 }
 
 func (n *Node) handleAppendResp(m Message) {
 	n.active[m.From] = true
+	n.ackReads(m.From, m.Context)
 	if m.Reject {
 		if m.Hint > 0 && m.Hint < n.next[m.From] {
 			n.next[m.From] = m.Hint
@@ -471,6 +526,29 @@ func (n *Node) handleAppendResp(m Message) {
 	if n.next[m.From] <= n.lastIndex() {
 		n.sendAppend(m.From)
 	}
+}
+
+// ackReads records that from answered an append carrying read sequence ctx.
+// That append was sent after every read numbered ctx or lower was registered,
+// and the answer came back in our term, so from still followed us then. A read
+// acknowledged by a quorum is confirmed. Acknowledging a read acknowledges all
+// older ones too, so confirmed reads always form a prefix of the queue.
+func (n *Node) ackReads(from int, ctx uint64) {
+	if ctx == 0 || len(n.reads) == 0 {
+		return
+	}
+	for i := range n.reads {
+		if n.reads[i].seq > ctx {
+			break
+		}
+		n.reads[i].acks[from] = true
+	}
+	done := 0
+	for done < len(n.reads) && len(n.reads[done].acks) >= n.quorum() {
+		n.readStates = append(n.readStates, n.reads[done].ReadState)
+		done++
+	}
+	n.reads = n.reads[done:]
 }
 
 func (n *Node) campaign(pre bool) { n.startCampaign(pre, false) }
@@ -529,6 +607,7 @@ func (n *Node) becomeFollower(term uint64, lead int) {
 	n.state = Follower
 	n.lead = lead
 	n.transferee = None
+	n.reads = nil
 	n.resetTimer()
 }
 
@@ -536,6 +615,7 @@ func (n *Node) becomeLeader() {
 	n.state = Leader
 	n.lead = n.cfg.ID
 	n.transferee = None
+	n.reads = nil
 	n.resetTimer()
 	n.next, n.match, n.active = map[int]uint64{}, map[int]uint64{}, map[int]bool{}
 	for _, id := range n.cfg.Peers {
@@ -585,14 +665,14 @@ func (n *Node) sendAppend(to int) {
 	if next <= n.p.Snapshot.Index {
 		// The entries this follower needs are gone. Send the snapshot that replaced them.
 		snap := n.p.Snapshot
-		n.send(Message{Type: MsgSnap, To: to, Term: n.p.Term, Snapshot: &snap})
+		n.send(Message{Type: MsgSnap, To: to, Term: n.p.Term, Snapshot: &snap, Context: n.readSeq})
 		return
 	}
 	prevTerm, _ := n.termAt(next - 1)
 	n.send(Message{
 		Type: MsgApp, To: to, Term: n.p.Term,
 		LogIndex: next - 1, LogTerm: prevTerm,
-		Entries: n.entriesFrom(next), Commit: n.commit,
+		Entries: n.entriesFrom(next), Commit: n.commit, Context: n.readSeq,
 	})
 }
 
