@@ -396,3 +396,196 @@ func TestReadIndexOnASingleNodeIsImmediate(t *testing.T) {
 		t.Fatalf("want an immediate read at commit %d, got %v", n.Commit(), got)
 	}
 }
+
+func leased(c *Config) { c.CheckQuorum, c.ReadLease = true, true }
+
+// aged moves every clock past the election timeout a node holds its vote for
+// after it starts, so elect can run at once.
+func aged(nodes map[int]*Node) map[int]*Node {
+	for _, n := range nodes {
+		n.clock = uint64(n.cfg.ElectionTick)
+	}
+	return nodes
+}
+
+// leaseCluster elects node 0 and has it commit an entry sent after its clock
+// started, so the answers carry a send time it can count.
+func leaseCluster(t *testing.T) map[int]*Node {
+	t.Helper()
+	nodes := aged(cluster(t, 3, leased))
+	elect(t, nodes, 0)
+	nodes[0].Tick()
+	nodes[0].Propose([]byte("a"))
+	exchange(nodes)
+	return nodes
+}
+
+func TestLeaseReadIsServedAtOnceAndExpires(t *testing.T) {
+	nodes := leaseCluster(t)
+	leader := nodes[0]
+	if nodes[1].LeaseRead(1) {
+		t.Fatal("a follower served a lease read")
+	}
+	if !leader.LeaseRead(4) {
+		t.Fatal("the leader refused a lease read right after a quorum answered")
+	}
+	if len(leader.Messages()) != 0 {
+		t.Fatal("a lease read sent messages")
+	}
+	if got := leader.ReadStates(); len(got) != 1 || got[0].Ctx != 4 || got[0].Index != leader.Commit() {
+		t.Fatalf("want read 4 at commit %d, got %v", leader.Commit(), got)
+	}
+	// Cut off from both followers, the lease runs out before CheckQuorum notices.
+	for i := 0; i < 9; i++ {
+		leader.Tick()
+		leader.Messages()
+	}
+	if !leader.LeaseRead(5) {
+		t.Fatal("the lease ended before an election timeout had passed since the answered send")
+	}
+	leader.ReadStates()
+	leader.Tick()
+	leader.Messages()
+	if leader.State() != Leader {
+		t.Fatal("setup failed: the leader stepped down")
+	}
+	if leader.LeaseRead(6) {
+		t.Fatal("a lease read was served an election timeout after the answered send")
+	}
+	if len(leader.ReadStates()) != 0 {
+		t.Fatal("a refused lease read came out of ReadStates")
+	}
+}
+
+func TestLeaseReadIsShortenedByClockDrift(t *testing.T) {
+	nodes := aged(cluster(t, 3, func(c *Config) { leased(c); c.ClockDrift = 3 }))
+	elect(t, nodes, 0)
+	nodes[0].Tick()
+	nodes[0].Propose([]byte("a"))
+	exchange(nodes)
+	for i := 0; i < 6; i++ {
+		nodes[0].Tick()
+		nodes[0].Messages()
+	}
+	if !nodes[0].LeaseRead(1) {
+		t.Fatal("the lease ended early")
+	}
+	nodes[0].Tick()
+	if nodes[0].LeaseRead(2) {
+		t.Fatal("the lease outlived ElectionTick-ClockDrift ticks")
+	}
+}
+
+func TestLeaseReadNeedsCheckQuorumAndACommitInTheTerm(t *testing.T) {
+	plain := cluster(t, 3, func(c *Config) { c.ReadLease = true })
+	elect(t, plain, 0)
+	plain[0].Tick()
+	plain[0].Propose([]byte("a"))
+	exchange(plain)
+	if plain[0].LeaseRead(1) {
+		t.Fatal("a lease was granted without CheckQuorum to back it")
+	}
+
+	nodes := aged(cluster(t, 3, leased))
+	nodes[1].campaign(false)
+	for _, m := range nodes[1].Messages() {
+		if m.To == 2 {
+			nodes[2].Step(m)
+		}
+	}
+	for _, m := range nodes[2].Messages() {
+		nodes[1].Step(m)
+	}
+	if nodes[1].State() != Leader {
+		t.Fatalf("setup failed: node 1 is %v", nodes[1].State())
+	}
+	if nodes[1].LeaseRead(2) {
+		t.Fatal("a new leader served a lease read before committing an entry of its term")
+	}
+}
+
+func TestATransferEndsTheLeaseForTheTerm(t *testing.T) {
+	nodes := leaseCluster(t)
+	leader := nodes[0]
+	if !leader.TransferLeadership(2) {
+		t.Fatal("transfer refused")
+	}
+	if leader.LeaseRead(1) {
+		t.Fatal("a lease read was served during a transfer, whose election skips the leases")
+	}
+	// Abandon the transfer: its TimeoutNow may still be in flight.
+	leader.Messages()
+	for i := 0; i < 10; i++ {
+		leader.Tick()
+		for _, m := range leader.Messages() {
+			if m.Type != MsgTimeoutNow {
+				nodes[m.To].Step(m)
+			}
+		}
+		for _, id := range []int{1, 2} {
+			for _, m := range nodes[id].Messages() {
+				leader.Step(m)
+			}
+		}
+	}
+	if leader.Transferee() != None || leader.State() != Leader {
+		t.Fatalf("setup failed: transferee %d, state %v", leader.Transferee(), leader.State())
+	}
+	if leader.LeaseRead(2) {
+		t.Fatal("a lease came back in the term a transfer was started")
+	}
+}
+
+func TestARestartedNodeHoldsItsVoteForAnElectionTimeout(t *testing.T) {
+	for _, lease := range []bool{true, false} {
+		nodes := aged(cluster(t, 3, func(c *Config) { c.CheckQuorum, c.ReadLease = true, lease }))
+		elect(t, nodes, 0)
+		exchange(nodes)
+		old := nodes[1]
+		reborn := New(old.cfg, old.p)
+		vote := Message{Type: MsgVote, From: 2, To: 1, Term: reborn.Term() + 1, LogIndex: 99, LogTerm: 99}
+		reborn.Step(vote)
+		granted := reborn.Term() == vote.Term && reborn.p.Vote == 2
+		if lease && granted {
+			t.Fatal("with read leases a restarted node voted at once, behind a leader's lease")
+		}
+		if !lease && !granted {
+			t.Fatal("without read leases a restarted node should vote at once")
+		}
+		if lease {
+			for i := 0; i < 10; i++ {
+				reborn.Tick()
+			}
+			reborn.Messages()
+			reborn.Step(vote)
+			if reborn.p.Vote != 2 {
+				t.Fatal("the restarted node still refused to vote after an election timeout")
+			}
+		}
+	}
+}
+
+func TestAStaleHigherTermDoesNotEndTheLease(t *testing.T) {
+	for _, lease := range []bool{true, false} {
+		nodes := aged(cluster(t, 3, func(c *Config) { c.CheckQuorum, c.ReadLease = true, lease }))
+		elect(t, nodes, 0)
+		nodes[0].Tick()
+		nodes[0].Propose([]byte("a"))
+		exchange(nodes)
+		follower := nodes[1]
+		// A late answer to a pre-vote it sent long ago raises its term and
+		// makes it forget the leader.
+		follower.Step(Message{Type: MsgPreVoteResp, From: 2, To: 1, Term: 5, Reject: true})
+		if follower.Term() != 5 || follower.Leader() != None {
+			t.Fatalf("setup failed: term %d, leader %d", follower.Term(), follower.Leader())
+		}
+		follower.Step(Message{Type: MsgVote, From: 2, To: 1, Term: 6, LogIndex: 99, LogTerm: 99})
+		granted := follower.p.Vote == 2
+		if lease && granted {
+			t.Fatal("with read leases the follower voted while the leader's lease still counted on it")
+		}
+		if !lease && !granted {
+			t.Fatal("without read leases the follower should have voted")
+		}
+	}
+}
