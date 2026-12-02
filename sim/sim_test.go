@@ -419,3 +419,36 @@ func TestReadIndexWithoutPreVoteOrCheckQuorum(t *testing.T) {
 		}
 	}
 }
+
+// A lease read skips the confirmation round too, so the leader's only
+// protection is that a quorum promised to vote for no one else for a while.
+// Random faults do not reach the narrow schedules that break a lease (a late
+// TimeoutNow, a restart, a stale higher term); the raft unit tests cover those.
+func TestRandomFaultsWithLeaseReads(t *testing.T) {
+	leased, total := 0, 0
+	for seed := int64(1); seed <= int64(seeds(t, 120)); seed++ {
+		o := faulty(seed)
+		o.LeaseReads = true
+		o.Transfers = seed%2 == 0
+		result := Run(o)
+		if result.Violation != "" {
+			t.Fatalf("seed %d: %s", seed, result.Violation)
+		}
+		leased += result.LeaseReads
+		total += result.IndexReads
+	}
+	if leased == 0 {
+		t.Fatal("no get was answered from a lease")
+	}
+	t.Logf("%d of %d gets answered without the log came from a lease", leased, total)
+}
+
+func TestLeaseReadsOnThreeNodesOnALossyNetwork(t *testing.T) {
+	for seed := int64(1); seed <= int64(seeds(t, 80)); seed++ {
+		o := faulty(seed)
+		o.Nodes, o.DropRate, o.FaultEvery, o.LeaseReads, o.Transfers = 3, 0.2, 60, true, true
+		if result := Run(o); result.Violation != "" {
+			t.Fatalf("seed %d: %s", seed, result.Violation)
+		}
+	}
+}
