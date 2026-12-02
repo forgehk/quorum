@@ -7,7 +7,7 @@
 //	node.Propose(data)     // a client wants this appended (leaders only)
 //	node.Messages()        // what to send
 //	node.Applies()         // what the state machine must apply, in order
-//	node.ReadStates()      // reads confirmed by ReadIndex, safe once applied
+//	node.ReadStates()      // reads confirmed by ReadIndex or a lease, safe once applied
 //
 // Because every input is explicit, a whole cluster can be run inside one
 // goroutine with a seeded random source and replayed exactly. The sim package
@@ -16,8 +16,8 @@
 // Implemented: leader election with randomized timeouts, Pre-Vote, CheckQuorum,
 // log replication with fast conflict back-off, the current-term commit rule,
 // log compaction, snapshot transfer to followers that have fallen behind,
-// leadership transfer, and linearizable reads through ReadIndex. Not
-// implemented: membership changes.
+// leadership transfer, linearizable reads through ReadIndex, and read leases
+// that skip ReadIndex's confirmation round. Not implemented: membership changes.
 package raft
 
 import (
@@ -81,6 +81,7 @@ type Message struct {
 	Snapshot *Snapshot
 	Transfer bool   // votes: the leader asked for this election, so a lease does not hold it back
 	Context  uint64 // appends: the leader's latest read request. Append responses echo it back.
+	Sent     uint64 // appends: the leader's clock when it sent them. Append responses echo it back.
 }
 
 // Persistent is the state Raft requires on stable storage. A Node writes to it
@@ -103,7 +104,17 @@ type Config struct {
 	PreVote       bool // ask before disrupting: do not bump the term until a quorum would vote
 	CheckQuorum   bool // a leader that cannot reach a quorum steps down
 	MaxBatch      int  // most entries in one append
-	Rand          *rand.Rand
+	// ReadLease lets a leader answer reads without a confirmation round while
+	// a quorum has heard from it within the last election timeout (LeaseRead).
+	// It needs CheckQuorum, and every member must set it: a node then refuses
+	// votes for an election timeout after it last heard from a leader, even if
+	// it has since learned of a higher term, and for an election timeout after
+	// it starts, since a restart forgets which leader it followed.
+	ReadLease bool
+	// ClockDrift is how many ticks two nodes' clocks may disagree by over one
+	// election timeout. The lease is shortened by that much.
+	ClockDrift int
+	Rand       *rand.Rand
 }
 
 // ReadState is a read that ReadIndex confirmed: the node was still leader when
@@ -154,6 +165,11 @@ type Node struct {
 	readSeq    uint64        // numbers read requests; every append carries the latest
 	reads      []pendingRead // registered reads still waiting for a quorum, oldest first
 	readStates []ReadState
+
+	clock       uint64         // ticks since this node started
+	heardLeader uint64         // clock when a leader last reached us; 0 also covers the time after a start
+	acked       map[int]uint64 // leaders: the newest send time each peer has answered in this term
+	transferred bool           // leaders: a transfer was started in this term, so no lease holds
 }
 
 // New starts a node from its persistent state. A node that restarts with a
@@ -185,6 +201,7 @@ func (n *Node) Transferee() int { return n.transferee }
 
 // Tick advances logical time by one unit.
 func (n *Node) Tick() {
+	n.clock++
 	n.electionElapsed++
 	if n.state != Leader {
 		if n.electionElapsed >= n.timeout {
@@ -245,6 +262,9 @@ func (n *Node) TransferLeadership(to int) bool {
 		return true
 	}
 	n.transferee, n.transferElapsed = to, 0
+	// The target's election skips the voters' leases, and a TimeoutNow can
+	// arrive late, after the transfer was abandoned. No lease is safe after this.
+	n.transferred = true
 	if n.match[to] == n.lastIndex() {
 		n.send(Message{Type: MsgTimeoutNow, To: to, Term: n.p.Term})
 	} else {
@@ -276,6 +296,46 @@ func (n *Node) ReadIndex(ctx uint64) bool {
 	n.reads = append(n.reads, pendingRead{ReadState: read, seq: n.readSeq, acks: map[int]bool{n.cfg.ID: true}})
 	n.broadcast()
 	return true
+}
+
+// LeaseRead serves a read identified by ctx at once, without the confirmation
+// round of ReadIndex, if this leader holds a lease: a quorum has answered
+// appends it sent less than ElectionTick-ClockDrift ticks ago. Every node in
+// that quorum refuses votes for an election timeout after such an append
+// arrived, so no other leader can have been elected since. The read comes out
+// of ReadStates at the current commit index. It reports false when there is no
+// lease (ReadLease or CheckQuorum off, no recent quorum, a transfer started in
+// this term, or no entry of this term committed yet); the caller can then fall
+// back to ReadIndex.
+func (n *Node) LeaseRead(ctx uint64) bool {
+	if !n.leaseValid() {
+		return false
+	}
+	n.readStates = append(n.readStates, ReadState{Ctx: ctx, Index: n.commit})
+	return true
+}
+
+func (n *Node) leaseValid() bool {
+	if n.state != Leader || !n.cfg.ReadLease || !n.cfg.CheckQuorum || n.transferred {
+		return false
+	}
+	if term, _ := n.termAt(n.commit); term != n.p.Term {
+		return false
+	}
+	sent := make([]uint64, 0, len(n.cfg.Peers))
+	for _, id := range n.cfg.Peers {
+		if id == n.cfg.ID {
+			sent = append(sent, n.clock)
+		} else {
+			sent = append(sent, n.acked[id])
+		}
+	}
+	sort.Slice(sent, func(i, j int) bool { return sent[i] > sent[j] })
+	start := sent[n.quorum()-1]
+	if start == 0 && n.quorum() > 1 {
+		return false // no quorum has answered anything sent after our clock started
+	}
+	return int64(n.clock) < int64(start)+int64(n.cfg.ElectionTick-n.cfg.ClockDrift)
 }
 
 // ReadStates returns the reads confirmed since the last call and clears them.
@@ -424,6 +484,7 @@ func (n *Node) handleVote(m Message) {
 func (n *Node) handleAppend(m Message) {
 	n.lead = m.From
 	n.electionElapsed = 0
+	n.heardLeader = n.clock
 
 	prev, prevTerm, entries := m.LogIndex, m.LogTerm, m.Entries
 	lastNew := prev + uint64(len(entries))
@@ -433,13 +494,13 @@ func (n *Node) handleAppend(m Message) {
 		// Everything through our snapshot is committed and identical on the leader. Skip it.
 		skip := snap.Index - prev
 		if skip >= uint64(len(entries)) {
-			n.send(Message{Type: MsgAppResp, To: m.From, Term: n.p.Term, Context: m.Context, Match: snap.Index})
+			n.send(Message{Type: MsgAppResp, To: m.From, Term: n.p.Term, Context: m.Context, Sent: m.Sent, Match: snap.Index})
 			return
 		}
 		entries, prev, prevTerm = entries[skip:], snap.Index, snap.Term
 	}
 	if prev > n.lastIndex() {
-		n.send(Message{Type: MsgAppResp, To: m.From, Term: n.p.Term, Context: m.Context, Reject: true, Hint: n.lastIndex() + 1})
+		n.send(Message{Type: MsgAppResp, To: m.From, Term: n.p.Term, Context: m.Context, Sent: m.Sent, Reject: true, Hint: n.lastIndex() + 1})
 		return
 	}
 	if ours, _ := n.termAt(prev); ours != prevTerm {
@@ -451,7 +512,7 @@ func (n *Node) handleAppend(m Message) {
 			}
 			hint--
 		}
-		n.send(Message{Type: MsgAppResp, To: m.From, Term: n.p.Term, Context: m.Context, Reject: true, Hint: hint})
+		n.send(Message{Type: MsgAppResp, To: m.From, Term: n.p.Term, Context: m.Context, Sent: m.Sent, Reject: true, Hint: hint})
 		return
 	}
 	for i, entry := range entries {
@@ -469,15 +530,16 @@ func (n *Node) handleAppend(m Message) {
 	if c := min(m.Commit, lastNew); c > n.commit {
 		n.commit = c
 	}
-	n.send(Message{Type: MsgAppResp, To: m.From, Term: n.p.Term, Context: m.Context, Match: lastNew})
+	n.send(Message{Type: MsgAppResp, To: m.From, Term: n.p.Term, Context: m.Context, Sent: m.Sent, Match: lastNew})
 }
 
 func (n *Node) handleSnapshot(m Message) {
 	n.lead = m.From
 	n.electionElapsed = 0
+	n.heardLeader = n.clock
 	snap := *m.Snapshot
 	if snap.Index <= n.commit {
-		n.send(Message{Type: MsgAppResp, To: m.From, Term: n.p.Term, Context: m.Context, Match: n.commit})
+		n.send(Message{Type: MsgAppResp, To: m.From, Term: n.p.Term, Context: m.Context, Sent: m.Sent, Match: n.commit})
 		return
 	}
 	if t, ok := n.termAt(snap.Index); ok && t == snap.Term {
@@ -489,11 +551,15 @@ func (n *Node) handleSnapshot(m Message) {
 	n.commit = snap.Index
 	n.applied = snap.Index
 	n.pendingSnap = &snap
-	n.send(Message{Type: MsgAppResp, To: m.From, Term: n.p.Term, Context: m.Context, Match: snap.Index})
+	n.send(Message{Type: MsgAppResp, To: m.From, Term: n.p.Term, Context: m.Context, Sent: m.Sent, Match: snap.Index})
 }
 
 func (n *Node) handleAppendResp(m Message) {
 	n.active[m.From] = true
+	if m.Sent > n.acked[m.From] {
+		// Even a rejection proves from took us as its leader when it answered.
+		n.acked[m.From] = m.Sent
+	}
 	n.ackReads(m.From, m.Context)
 	if m.Reject {
 		if m.Hint > 0 && m.Hint < n.next[m.From] {
@@ -615,9 +681,11 @@ func (n *Node) becomeLeader() {
 	n.state = Leader
 	n.lead = n.cfg.ID
 	n.transferee = None
+	n.transferred = false
 	n.reads = nil
 	n.resetTimer()
 	n.next, n.match, n.active = map[int]uint64{}, map[int]uint64{}, map[int]bool{}
+	n.acked = map[int]uint64{}
 	for _, id := range n.cfg.Peers {
 		n.next[id] = n.lastIndex() + 1
 	}
@@ -665,14 +733,14 @@ func (n *Node) sendAppend(to int) {
 	if next <= n.p.Snapshot.Index {
 		// The entries this follower needs are gone. Send the snapshot that replaced them.
 		snap := n.p.Snapshot
-		n.send(Message{Type: MsgSnap, To: to, Term: n.p.Term, Snapshot: &snap, Context: n.readSeq})
+		n.send(Message{Type: MsgSnap, To: to, Term: n.p.Term, Snapshot: &snap, Context: n.readSeq, Sent: n.clock})
 		return
 	}
 	prevTerm, _ := n.termAt(next - 1)
 	n.send(Message{
 		Type: MsgApp, To: to, Term: n.p.Term,
 		LogIndex: next - 1, LogTerm: prevTerm,
-		Entries: n.entriesFrom(next), Commit: n.commit, Context: n.readSeq,
+		Entries: n.entriesFrom(next), Commit: n.commit, Context: n.readSeq, Sent: n.clock,
 	})
 }
 
@@ -682,7 +750,15 @@ func (n *Node) send(m Message) {
 }
 
 func (n *Node) inLease() bool {
-	return n.cfg.CheckQuorum && n.lead != None && n.electionElapsed < n.cfg.ElectionTick
+	if !n.cfg.CheckQuorum {
+		return false
+	}
+	if n.lead != None && n.electionElapsed < n.cfg.ElectionTick {
+		return true
+	}
+	// With read leases a leader may be counting on us even after we lost track
+	// of it: a stale reply can raise our term, and a restart forgets it.
+	return n.cfg.ReadLease && n.clock-n.heardLeader < uint64(n.cfg.ElectionTick)
 }
 
 func (n *Node) resetTimer() {
