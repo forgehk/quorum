@@ -56,6 +56,14 @@ type Options struct {
 	// from its store once it has applied the confirmed index. Off by default,
 	// so existing seeds replay unchanged.
 	ReadIndex bool
+	// LeaseReads answers gets from the leader's lease when it holds one
+	// (raft.Config.ReadLease), with no confirmation round, and through
+	// ReadIndex otherwise. Off by default, so existing seeds replay unchanged.
+	LeaseReads bool
+	// ClockDrift shortens the lease by this many ticks. The simulated clocks
+	// never drift, so 0 is safe here; a negative value stretches the lease
+	// past the election timeout, which is wrong on purpose.
+	ClockDrift int
 	// UnsafeLocalReads answers gets from the local state of whichever node believes
 	// it is the leader, without going through the log. It is wrong on purpose: a
 	// deposed leader that has not yet noticed serves stale data. The tests use it
@@ -92,7 +100,8 @@ type Stats struct {
 	Crashes    int
 	Partitions int
 	Transfers  int // leadership transfers started
-	IndexReads int // gets answered through ReadIndex
+	IndexReads int // gets answered without the log, through ReadIndex or a lease
+	LeaseReads int // gets answered from a lease, without a confirmation round
 	Messages   int
 	Dropped    int
 }
@@ -180,6 +189,7 @@ func (c *Cluster) start(m *member) {
 		ID: m.id, Peers: peers,
 		ElectionTick: c.o.ElectionTick, HeartbeatTick: c.o.HeartbeatTick,
 		PreVote: !c.o.NoPreVote, CheckQuorum: !c.o.NoCheckQuorum,
+		ReadLease: c.o.LeaseReads, ClockDrift: c.o.ClockDrift,
 		Rand: rand.New(rand.NewSource(c.o.Seed*1000003 + int64(m.id)*7919 + int64(m.incarnation))),
 	}, m.p)
 }
@@ -389,7 +399,9 @@ func (c *Cluster) runClients() {
 			c.complete(cl, target.store.Read(cl.cmd.Key))
 			continue
 		}
-		if c.o.ReadIndex && cl.cmd.Op == kv.Get {
+		if c.o.LeaseReads && cl.cmd.Op == kv.Get && target.node.LeaseRead(readCtx(cl)) {
+			c.stats.LeaseReads++
+		} else if (c.o.ReadIndex || c.o.LeaseReads) && cl.cmd.Op == kv.Get {
 			if !target.node.ReadIndex(readCtx(cl)) {
 				continue // a new leader that has not committed in its term yet; ask again next tick
 			}
