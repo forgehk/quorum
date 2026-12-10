@@ -27,8 +27,9 @@ No dependencies outside the Go standard library.
 | Leadership transfer | The leader stops taking proposals, catches the target's log up, then tells it to stand at once; voters set their leases aside for that one election, and a handover that has not happened within an election timeout is dropped |
 | ReadIndex reads | A get skips the log: the leader notes its commit index, confirms with one round of appends that a quorum still follows it, and the node answers once it has applied that index. Refused until the leader has committed an entry of its own term |
 | Read leases | With `ReadLease` set, a leader that a quorum answered within the last election timeout (less a clock drift margin) serves a get at once, with no round of appends. Followers refuse votes for an election timeout after they last heard from a leader, even after a stale reply raises their term, and for an election timeout after a restart. A leader that has started a transfer holds no lease for the rest of its term |
+| On-disk log | Package `wal` keeps a node's term, vote, snapshot and log in one file of CRC-32C checksummed records. `Save` appends only what changed since the last call (a new term or vote, new entries, a cut where a leader overwrote a conflicting suffix) and syncs before the node's messages go out; a new snapshot rewrites the file and renames it into place. A torn record at the end is cut off on open; a damaged record before the end is reported, not skipped |
 
-Not implemented: membership changes, a network transport and an on-disk log. The node is the algorithm; the simulator is its only host so far.
+Not implemented: membership changes and a network transport. The node is the algorithm; the simulator is its only host so far.
 
 ## What the simulator checks
 
@@ -44,6 +45,8 @@ At the end of every run, after the network is healed and every node restarted:
 - **Linearizability.** The history the clients observed (calls, returns, results) can be explained by one sequential order of their operations that respects real time. Checked per key with the Wing and Gong search and Lowe's memoization.
 
 The fault injector partitions the cluster at random, isolates the current leader, crashes nodes (never more than a minority at once) and restarts them. Messages are delayed by a random number of ticks, which reorders them, and are dropped and duplicated at configurable rates. Clients retry timed-out commands against other nodes, which is what exercises the exactly-once path.
+
+With `sim.Options.Dir` set, every node saves its state to a write-ahead log before it sends, and a crash throws the in-memory state away: the node restarts from what it reads back from disk. The simulator is deterministic, so a test runs the same seeds with and without the logs and requires identical runs, down to every counter. The log's own tests cut the file at every byte and check that each cut opens as the last whole state and takes new writes.
 
 ```console
 $ go run ./cmd/quorum-sim -seeds 1500
@@ -76,7 +79,7 @@ seed 26: VIOLATION at tick 4009: linearizability: no sequential order explains t
 ## Use
 
 ```bash
-go test ./...                          # 53 tests, about 12 seconds
+go test ./...                          # 61 tests, about 15 seconds
 go test -race ./...                    # the same under the race detector
 QUORUM_SEEDS=2000 go test ./sim        # more seeds per property test
 
@@ -107,13 +110,14 @@ for _, r := range node.ReadStates() { serveOnceApplied(r.Ctx, r.Index) }
 raft/       the algorithm: one file, no goroutines, no I/O
 kv/         the replicated state machine: get, put, delete, compare-and-swap, sessions
 lincheck/   the linearizability checker and the key-value model it checks against
+wal/        the write-ahead log that keeps a node's persistent state on disk
 sim/        cluster, network, clients, fault injector and the property checks
 cmd/quorum-sim/   run seeds from the command line
 ```
 
 ## Limits
 
-- Storage is modelled as synchronous and atomic. What a node wrote before a crash is there afterwards. Torn writes and disks that lie about fsync are out of scope.
+- In the simulator, storage is synchronous and atomic: what a node wrote before a crash is there afterwards, in memory or, with `Dir`, in its log (unsynced, since a simulated crash is a process crash). The log handles a torn final write, but disks that lie about fsync, and damage that destroys records a quorum was promised, are out of scope.
 - The linearizability search can take exponential time to *reject* a history with many overlapping operations. The simulator keeps the overlap small: one operation in flight per client.
 - Read leases trust clocks: `ClockDrift` must cover the most two nodes' clocks can disagree over an election timeout. The simulated clocks never drift.
 - Passing seeds are evidence, not proof. See the experiment above that random faults missed.
