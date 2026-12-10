@@ -15,8 +15,11 @@
 //     every outstanding operation completes.
 //   - Convergence: every node ends with an identical store.
 //
-// Storage is modelled as synchronous and atomic: what a node wrote before a
-// crash is there after it. Torn writes and lying disks are out of scope.
+// By default storage is modelled as synchronous and atomic: what a node wrote
+// before a crash is there after it. With Options.Dir set, every node keeps its
+// state in a write-ahead log (package wal) instead, and a restarted node starts
+// from what it reads back from disk. Torn writes and lying disks are out of
+// scope here; the wal package tests torn writes on its own.
 package sim
 
 import (
@@ -24,11 +27,13 @@ import (
 	"fmt"
 	"hash/fnv"
 	"math/rand"
+	"path/filepath"
 	"sort"
 
 	"github.com/forgehk/quorum/kv"
 	"github.com/forgehk/quorum/lincheck"
 	"github.com/forgehk/quorum/raft"
+	"github.com/forgehk/quorum/wal"
 )
 
 type Options struct {
@@ -69,6 +74,12 @@ type Options struct {
 	// deposed leader that has not yet noticed serves stale data. The tests use it
 	// to prove the checker catches a real bug.
 	UnsafeLocalReads bool
+	// Dir, when set, persists each node's raft state in a write-ahead log
+	// under Dir/node-<id>, saved before the node's messages are sent. A
+	// crash closes the log and drops the in-memory state; a restart reopens
+	// the log and starts from what it holds. The logs are not synced: a
+	// simulated crash is a process crash, and the page cache survives it.
+	Dir string
 }
 
 func (o Options) withDefaults() Options {
@@ -120,6 +131,7 @@ type packet struct {
 type member struct {
 	id          int
 	p           *raft.Persistent
+	wal         *wal.WAL   // with Options.Dir; nil while crashed
 	node        *raft.Node // nil while crashed
 	store       *kv.Store
 	incarnation int
@@ -181,6 +193,14 @@ func (c *Cluster) start(m *member) {
 	peers := make([]int, c.o.Nodes)
 	for i := range peers {
 		peers[i] = i
+	}
+	if c.o.Dir != "" && m.wal == nil {
+		w, p, err := wal.Open(filepath.Join(c.o.Dir, fmt.Sprintf("node-%d", m.id)), wal.Options{NoSync: true})
+		if err != nil {
+			c.fail("node %d could not open its log: %v", m.id, err)
+			p = raft.NewPersistent()
+		}
+		m.wal, m.p = w, p
 	}
 	m.incarnation++
 	m.store = kv.New()
@@ -264,6 +284,7 @@ func (c *Cluster) drain(m *member) {
 	if m.node == nil {
 		return
 	}
+	c.save(m)
 	for _, msg := range m.node.Messages() {
 		c.send(msg)
 	}
@@ -309,6 +330,7 @@ func (c *Cluster) drain(m *member) {
 	if c.o.SnapshotEvery > 0 && m.node.Applied()-m.p.Snapshot.Index >= uint64(c.o.SnapshotEvery) {
 		m.node.Compact(m.node.Applied(), m.store.Snapshot())
 		c.stats.Snapshots++
+		c.save(m)
 	}
 	if m.node.State() == raft.Leader {
 		term := m.node.Term()
@@ -317,6 +339,17 @@ func (c *Cluster) drain(m *member) {
 		}
 		c.leaders[term] = m.id
 		c.stats.Terms = len(c.leaders)
+	}
+}
+
+// save writes a node's raft state to its log, when it has one. drain calls it
+// before sending, because a message may promise what the state records.
+func (c *Cluster) save(m *member) {
+	if m.wal == nil {
+		return
+	}
+	if err := m.wal.Save(m.p); err != nil {
+		c.fail("node %d could not write its log: %v", m.id, err)
 	}
 }
 
@@ -512,6 +545,10 @@ func (c *Cluster) Crash(id int) {
 	if m.node != nil {
 		m.node, m.store = nil, nil
 		c.stats.Crashes++
+		if m.wal != nil {
+			m.wal.Close()
+			m.wal, m.p = nil, nil
+		}
 	}
 }
 
@@ -643,6 +680,11 @@ func Run(o Options) Result {
 	if c.bad == "" {
 		if ok, key := lincheck.CheckKV(c.history); !ok {
 			c.fail("linearizability: no sequential order explains the history of key %q", key)
+		}
+	}
+	for _, m := range c.members {
+		if m.wal != nil {
+			m.wal.Close()
 		}
 	}
 	return Result{Stats: c.stats, Violation: c.bad}
