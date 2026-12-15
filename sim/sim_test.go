@@ -452,3 +452,128 @@ func TestLeaseReadsOnThreeNodesOnALossyNetwork(t *testing.T) {
 		}
 	}
 }
+
+func TestRateSpreadMakesClocksRunAtTheirOwnRates(t *testing.T) {
+	const spread = 30
+	c := New(Options{Seed: 8, RateSpread: spread})
+	rates := map[int]bool{}
+	for _, m := range c.members {
+		if m.rate < 100-spread || m.rate > 100+spread {
+			t.Errorf("node %d runs at %d%%, outside the spread", m.id, m.rate)
+		}
+		rates[m.rate] = true
+	}
+	if len(rates) < 2 {
+		t.Fatalf("every clock runs at the same rate: %v", rates)
+	}
+	for _, m := range New(Options{Seed: 8}).members {
+		if m.rate != 100 {
+			t.Errorf("without RateSpread node %d runs at %d%%", m.id, m.rate)
+		}
+	}
+
+	o := faulty(42)
+	o.RateSpread = spread
+	if first, second := Run(o), Run(o); first != second {
+		t.Fatalf("the same seed gave two different runs:\n%+v\n%+v", first, second)
+	}
+}
+
+func TestDriftMarginCoversTheWorstPairOfClocks(t *testing.T) {
+	for electionTick := 10; electionTick <= 50; electionTick++ {
+		if got := DriftMargin(electionTick, 0); got != 0 {
+			t.Errorf("DriftMargin(%d, 0) = %d, want 0", electionTick, got)
+		}
+		for spread := 1; spread < 100; spread++ {
+			lease := electionTick - DriftMargin(electionTick, spread)
+			// The slow leader's lease, in simulated time, must not outlast the
+			// fast follower's promise. One tick more would.
+			if lease*(100+spread) > electionTick*(100-spread) {
+				t.Errorf("ElectionTick %d, spread %d: a lease of %d ticks is too long", electionTick, spread, lease)
+			}
+			if (lease+1)*(100+spread) <= electionTick*(100-spread) {
+				t.Errorf("ElectionTick %d, spread %d: a lease of %d ticks is shorter than it has to be", electionTick, spread, lease)
+			}
+		}
+	}
+}
+
+// staleLeaseRead cuts a leader with a slow clock off from followers with fast
+// ones, and reports whether it would still answer a get from its lease after
+// the others have elected a new leader and committed a newer value.
+func staleLeaseRead(t *testing.T, seed int64, spread, clockDrift int) bool {
+	t.Helper()
+	c := quiet(Options{Seed: seed, Nodes: 3, LeaseReads: true, ClockDrift: clockDrift})
+	mustDo(t, c, 1, put("k", "old"))
+	old := c.Leader()
+	for _, m := range c.members {
+		m.rate = 100 + spread
+	}
+	c.members[old].rate = 100 - spread
+	c.Run(100)
+	if c.Leader() != old {
+		return false // the fast followers outran the heartbeats before the cut
+	}
+	c.Isolate(old)
+	proposed := false
+	for i := 0; i < 400 && c.Node(old).State() == raft.Leader; i++ {
+		c.Tick()
+		lead := c.Leader()
+		if lead == old || lead == raft.None {
+			continue
+		}
+		if !proposed {
+			write := put("k", "new")
+			write.Client, write.Seq = scriptedClient, 2
+			_, _, proposed = c.Node(lead).Propose(kv.Encode(write))
+		}
+		if c.Store(lead).Read("k").Value == "new" && c.Node(old).LeaseRead(1) {
+			if got := c.Store(old).Read("k").Value; got != "old" {
+				t.Fatalf("seed %d: the cut-off leader has k=%q", seed, got)
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// Random faults do not line up a slow leader, fast followers and a quick
+// election, so this builds that schedule. It has to go wrong without the
+// margin, or passing with the margin would mean nothing.
+func TestDriftingClocksBreakALeaseWithoutTheMargin(t *testing.T) {
+	const spread, runs = 40, 200
+	without, with := 0, 0
+	for seed := int64(1); seed <= runs; seed++ {
+		if staleLeaseRead(t, seed, spread, 0) {
+			without++
+		}
+		if staleLeaseRead(t, seed, spread, DriftMargin(20, spread)) {
+			with++
+		}
+	}
+	if without == 0 {
+		t.Error("no stale read without a margin: the schedule does not test anything")
+	}
+	if with != 0 {
+		t.Errorf("%d of %d seeds served a stale read despite the margin", with, runs)
+	}
+	t.Logf("stale reads without the margin in %d of %d seeds", without, runs)
+}
+
+func TestRandomFaultsWithLeaseReadsOnDriftingClocks(t *testing.T) {
+	leased := 0
+	for seed := int64(1); seed <= int64(seeds(t, 80)); seed++ {
+		o := faulty(seed)
+		o.LeaseReads, o.Transfers = true, seed%2 == 0
+		o.RateSpread = 10 + 10*int(seed%3)
+		o.ClockDrift = DriftMargin(20, o.RateSpread)
+		result := Run(o)
+		if result.Violation != "" {
+			t.Fatalf("seed %d: %s", seed, result.Violation)
+		}
+		leased += result.LeaseReads
+	}
+	if leased == 0 {
+		t.Fatal("no get was answered from a lease")
+	}
+}
