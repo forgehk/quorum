@@ -3,6 +3,7 @@
 //	quorum-sim -seeds 200                 # 200 seeds with the default fault mix
 //	quorum-sim -seed 1337 -seeds 1 -v     # replay one seed
 //	quorum-sim -unsafe-reads              # watch the checker catch stale reads
+//	quorum-sim -lease-reads -rate-spread 20   # leases on clocks up to 20% off
 package main
 
 import (
@@ -29,7 +30,15 @@ func main() {
 	flag.BoolVar(&o.NoPreVote, "no-prevote", false, "turn Pre-Vote off")
 	flag.BoolVar(&o.NoCheckQuorum, "no-check-quorum", false, "turn CheckQuorum off")
 	flag.BoolVar(&o.UnsafeLocalReads, "unsafe-reads", false, "serve reads from local state (deliberately wrong)")
+	flag.BoolVar(&o.LeaseReads, "lease-reads", false, "serve reads from the leader's lease")
+	flag.IntVar(&o.RateSpread, "rate-spread", 0, "run each node's clock up to N percent fast or slow")
 	flag.Parse()
+	if o.RateSpread < 0 || o.RateSpread >= 100 {
+		fmt.Fprintln(os.Stderr, "-rate-spread must be between 0 and 99")
+		os.Exit(2)
+	}
+	o.ElectionTick = 20
+	o.ClockDrift = sim.DriftMargin(o.ElectionTick, o.RateSpread)
 
 	started := time.Now()
 	var total sim.Stats
