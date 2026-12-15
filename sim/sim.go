@@ -65,10 +65,16 @@ type Options struct {
 	// (raft.Config.ReadLease), with no confirmation round, and through
 	// ReadIndex otherwise. Off by default, so existing seeds replay unchanged.
 	LeaseReads bool
-	// ClockDrift shortens the lease by this many ticks. The simulated clocks
-	// never drift, so 0 is safe here; a negative value stretches the lease
-	// past the election timeout, which is wrong on purpose.
+	// ClockDrift shortens the lease by this many ticks. 0 is safe while every
+	// clock runs at the same rate; with RateSpread set, DriftMargin gives the
+	// value that is. A negative value stretches the lease past the election
+	// timeout, which is wrong on purpose.
 	ClockDrift int
+	// RateSpread makes the nodes' clocks disagree: each node's clock runs at
+	// its own fixed rate, drawn from the seed, up to this many percent fast or
+	// slow (below 100). Messages and clients stay on the simulator's time. Off
+	// by default, so existing seeds replay unchanged.
+	RateSpread int
 	// UnsafeLocalReads answers gets from the local state of whichever node believes
 	// it is the leader, without going through the log. It is wrong on purpose: a
 	// deposed leader that has not yet noticed serves stale data. The tests use it
@@ -99,6 +105,16 @@ func (o Options) withDefaults() Options {
 		o.OpRate = 0.08
 	}
 	return o
+}
+
+// DriftMargin returns the ClockDrift that keeps leases safe when every clock
+// runs within spread percent of the true rate. The worst pair is a leader
+// spread percent slow and a follower spread percent fast: while the follower
+// counts electionTick ticks, the leader counts only (100-spread)/(100+spread)
+// of them, so the lease has to end by then. Rounding to whole ticks costs at
+// most one more, which the append's trip to the follower already covers.
+func DriftMargin(electionTick, spread int) int {
+	return electionTick - electionTick*(100-spread)/(100+spread)
 }
 
 type Stats struct {
@@ -135,6 +151,8 @@ type member struct {
 	node        *raft.Node // nil while crashed
 	store       *kv.Store
 	incarnation int
+	rate        int              // clock ticks per 100 ticks of simulated time
+	phase       int              // progress towards the next clock tick, in hundredths
 	reads       []raft.ReadState // confirmed, waiting for the store to catch up
 }
 
@@ -178,8 +196,14 @@ func New(o Options) *Cluster {
 		o: o, rng: rand.New(rand.NewSource(o.Seed)), cut: map[[2]int]bool{}, lossy: true,
 		leaders: map[uint64]int{}, applied: map[uint64]uint64{}, scripted: map[uint64]kv.Result{},
 	}
+	// The rates have their own source, so drawing them does not disturb the
+	// faults and messages a seed produces.
+	rates := rand.New(rand.NewSource(o.Seed*1000003 - 1))
 	for id := 0; id < o.Nodes; id++ {
-		m := &member{id: id, p: raft.NewPersistent()}
+		m := &member{id: id, p: raft.NewPersistent(), rate: 100}
+		if o.RateSpread > 0 {
+			m.rate += rates.Intn(2*o.RateSpread+1) - o.RateSpread
+		}
 		c.members = append(c.members, m)
 		c.start(m)
 	}
@@ -220,8 +244,10 @@ func (c *Cluster) Tick() {
 	c.stats.Ticks = c.now
 	c.deliver()
 	for _, m := range c.members {
-		if m.node != nil {
-			m.node.Tick()
+		for m.phase += m.rate; m.phase >= 100; m.phase -= 100 {
+			if m.node != nil {
+				m.node.Tick()
+			}
 		}
 	}
 	c.runClients()
