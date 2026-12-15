@@ -74,18 +74,21 @@ seed 26: VIOLATION at tick 4009: linearizability: no sequential order explains t
 
 **Read leases with a safeguard removed.** A lease rests on three rules: a transfer ends it, a restarted node holds its vote for an election timeout, and a stale higher term does not release a follower's promise. Removing any one of them was *not* caught in 400 seeds (half of them without Pre-Vote). Stretching the lease to three election timeouts was not caught in 200 either: CheckQuorum makes a cut-off leader step down within two, and it stops serving reads with it. The schedules that break a lease are narrow, so each rule has a unit test that builds its schedule and fails without it.
 
+**Read leases on drifting clocks, without the margin.** With `sim.Options.RateSpread` set, each node's clock runs at its own rate, up to that many percent fast or slow, and `sim.DriftMargin` gives the `ClockDrift` that covers the worst pair. Leaving the margin out was *not* caught by random faults in 200 seeds at any spread up to 40%. So a test builds the schedule: a leader with a slow clock, cut off from followers with fast ones. At 40% it answers from its lease after the others have committed a newer value in 30 of 200 seeds. With the margin, none do.
+
 **Counting replicas of an old term's entry.** Removing the current-term condition from the commit rule was *not* caught in 600 seeds. The schedule that exposes it (figure 8 in the Raft paper) is too specific for random faults to hit at this scale. That rule is covered by a unit test that builds the exact situation instead. Random simulation finds a lot, and it is not a proof.
 
 ## Use
 
 ```bash
-go test ./...                          # 61 tests, about 15 seconds
+go test ./...                          # 65 tests, about 15 seconds
 go test -race ./...                    # the same under the race detector
 QUORUM_SEEDS=2000 go test ./sim        # more seeds per property test
 
 go run ./cmd/quorum-sim -seeds 500
 go run ./cmd/quorum-sim -seed 1337 -seeds 1 -v          # replay one seed
 go run ./cmd/quorum-sim -nodes 3 -drop 0.2 -fault-every 60
+go run ./cmd/quorum-sim -lease-reads -rate-spread 20    # clocks up to 20% fast or slow
 ```
 
 Driving a node yourself:
@@ -119,7 +122,7 @@ cmd/quorum-sim/   run seeds from the command line
 
 - In the simulator, storage is synchronous and atomic: what a node wrote before a crash is there afterwards, in memory or, with `Dir`, in its log (unsynced, since a simulated crash is a process crash). The log handles a torn final write, but disks that lie about fsync, and damage that destroys records a quorum was promised, are out of scope.
 - The linearizability search can take exponential time to *reject* a history with many overlapping operations. The simulator keeps the overlap small: one operation in flight per client.
-- Read leases trust clocks: `ClockDrift` must cover the most two nodes' clocks can disagree over an election timeout. The simulated clocks never drift.
+- Read leases trust clocks: `ClockDrift` must cover the most two nodes' clocks can disagree over an election timeout. The simulated clocks drift at a fixed rate per node; a clock that jumps or changes speed is not modelled.
 - Passing seeds are evidence, not proof. See the experiment above that random faults missed.
 
 ## License
