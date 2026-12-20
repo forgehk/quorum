@@ -28,8 +28,9 @@ No dependencies outside the Go standard library.
 | ReadIndex reads | A get skips the log: the leader notes its commit index, confirms with one round of appends that a quorum still follows it, and the node answers once it has applied that index. Refused until the leader has committed an entry of its own term |
 | Read leases | With `ReadLease` set, a leader that a quorum answered within the last election timeout (less a clock drift margin) serves a get at once, with no round of appends. Followers refuse votes for an election timeout after they last heard from a leader, even after a stale reply raises their term, and for an election timeout after a restart. A leader that has started a transfer holds no lease for the rest of its term |
 | On-disk log | Package `wal` keeps a node's term, vote, snapshot and log in one file of CRC-32C checksummed records. `Save` appends only what changed since the last call (a new term or vote, new entries, a cut where a leader overwrote a conflicting suffix) and syncs before the node's messages go out; a new snapshot rewrites the file and renames it into place. A torn record at the end is cut off on open; a damaged record before the end is reported, not skipped |
+| Network transport | Package `transport` carries messages over TCP in length-prefixed frames with an explicit binary encoding. `Send` never blocks the node: each peer has a bounded queue and its own goroutine, and a message that finds the queue full or the peer down is dropped and counted, since Raft already retries. A peer that is down is redialed with backoff; a frame that fails to decode, or is addressed to another node, closes its connection |
 
-Not implemented: membership changes and a network transport. The node is the algorithm; the simulator is its only host so far.
+Not implemented: membership changes. The node is the algorithm; the simulator is the host the property checks run in, and `transport` is what a real deployment would put between nodes. Its tests run a three node cluster over loopback TCP, and restart a follower on its old address after the leader has compacted past it, so it catches up through a snapshot sent over the connection.
 
 ## What the simulator checks
 
@@ -81,8 +82,9 @@ seed 26: VIOLATION at tick 4009: linearizability: no sequential order explains t
 ## Use
 
 ```bash
-go test ./...                          # 65 tests, about 15 seconds
+go test ./...                          # 73 tests, about 15 seconds
 go test -race ./...                    # the same under the race detector
+go test -fuzz FuzzDecode ./transport   # fuzz the message decoder
 QUORUM_SEEDS=2000 go test ./sim        # more seeds per property test
 
 go run ./cmd/quorum-sim -seeds 500
@@ -114,6 +116,7 @@ raft/       the algorithm: one file, no goroutines, no I/O
 kv/         the replicated state machine: get, put, delete, compare-and-swap, sessions
 lincheck/   the linearizability checker and the key-value model it checks against
 wal/        the write-ahead log that keeps a node's persistent state on disk
+transport/  raft messages over TCP: the wire encoding, per-peer send queues, reconnects
 sim/        cluster, network, clients, fault injector and the property checks
 cmd/quorum-sim/   run seeds from the command line
 ```
@@ -123,6 +126,7 @@ cmd/quorum-sim/   run seeds from the command line
 - In the simulator, storage is synchronous and atomic: what a node wrote before a crash is there afterwards, in memory or, with `Dir`, in its log (unsynced, since a simulated crash is a process crash). The log handles a torn final write, but disks that lie about fsync, and damage that destroys records a quorum was promised, are out of scope.
 - The linearizability search can take exponential time to *reject* a history with many overlapping operations. The simulator keeps the overlap small: one operation in flight per client.
 - Read leases trust clocks: `ClockDrift` must cover the most two nodes' clocks can disagree over an election timeout. The simulated clocks drift at a fixed rate per node; a clock that jumps or changes speed is not modelled.
+- The transport has no TLS and no authentication: any process that can reach a node's port can send it messages. Run it on a trusted network.
 - Passing seeds are evidence, not proof. See the experiment above that random faults missed.
 
 ## License
